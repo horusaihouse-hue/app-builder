@@ -1,0 +1,45 @@
+name: Publicize GHCR package
+
+on:
+  workflow_dispatch:
+
+jobs:
+  publicize:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Ensure token is available
+        run: |
+          if [ -z "${{ secrets.GHCR_PUBLICIZE_TOKEN }}" ]; then
+            echo "Error: set repository secret GHCR_PUBLICIZE_TOKEN (PAT with packages:write)." >&2
+            exit 1
+          fi
+
+      - name: Make GHCR package public (try org then user)
+        env:
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: app-builder
+          TOKEN: ${{ secrets.GHCR_PUBLICIZE_TOKEN }}
+        run: |
+          set -euo pipefail
+          DATA='{"visibility":"public"}'
+          ORG_URL="https://api.github.com/orgs/${OWNER}/packages/container/${PACKAGE}/visibility"
+          USER_URL="https://api.github.com/users/${OWNER}/packages/container/${PACKAGE}/visibility"
+
+          echo "Attempting to set visibility via org endpoint..."
+          HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH -H "Authorization: token ${TOKEN}" -H "Accept: application/vnd.github+json" "${ORG_URL}" -d "${DATA}" || true)
+          if [ "${HTTP}" = "200" ] || [ "${HTTP}" = "201" ] || [ "${HTTP}" = "204" ]; then
+            echo "Package visibility set to public via org endpoint."
+            exit 0
+          fi
+
+          echo "Org endpoint result: ${HTTP}. Trying user endpoint..."
+          HTTP2=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH -H "Authorization: token ${TOKEN}" -H "Accept: application/vnd.github+json" "${USER_URL}" -d "${DATA}" || true)
+          if [ "${HTTP2}" = "200" ] || [ "${HTTP2}" = "201" ] || [ "${HTTP2}" = "204" ]; then
+            echo "Package visibility set to public via user endpoint."
+            exit 0
+          fi
+
+          echo "Failed to set package visibility. org HTTP=${HTTP} user HTTP=${HTTP2}"
+          exit 1

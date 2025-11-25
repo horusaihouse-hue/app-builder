@@ -1,0 +1,101 @@
+name: ByteBot — automated deploy agent
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Build and publish Docker image"]
+    types: [completed]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  run-bytebot:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: false
+          tags: app-builder:local
+
+      - name: Push to GitHub Container Registry (GHCR)
+        if: always()
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/app-builder:latest
+
+      - name: Publicize GHCR package (optional)
+        if: ${{ secrets.GHCR_PUBLICIZE_TOKEN }}
+        env:
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: app-builder
+          TOKEN: ${{ secrets.GHCR_PUBLICIZE_TOKEN }}
+        run: |
+          set -euo pipefail
+          DATA='{"visibility":"public"}'
+          ORG_URL="https://api.github.com/orgs/${OWNER}/packages/container/${PACKAGE}/visibility"
+          USER_URL="https://api.github.com/users/${OWNER}/packages/container/${PACKAGE}/visibility"
+
+          echo "Attempting to set visibility via org endpoint..."
+          HTTP=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH -H "Authorization: token ${TOKEN}" -H "Accept: application/vnd.github+json" "${ORG_URL}" -d "${DATA}" || true)
+          if [ "${HTTP}" = "200" ] || [ "${HTTP}" = "201" ] || [ "${HTTP}" = "204" ]; then
+            echo "Package visibility set to public via org endpoint."
+            exit 0
+          fi
+
+          echo "Org endpoint result: ${HTTP}. Trying user endpoint..."
+          HTTP2=$(curl -s -o /dev/null -w "%{http_code}" -X PATCH -H "Authorization: token ${TOKEN}" -H "Accept: application/vnd.github+json" "${USER_URL}" -d "${DATA}" || true)
+          if [ "${HTTP2}" = "200" ] || [ "${HTTP2}" = "201" ] || [ "${HTTP2}" = "204" ]; then
+            echo "Package visibility set to public via user endpoint."
+            exit 0
+          fi
+
+          echo "Failed to set package visibility. org HTTP=${HTTP} user HTTP=${HTTP2}"
+          exit 1
+
+      - name: Push to Docker Hub (optional)
+        if: ${{ secrets.DOCKERHUB_USERNAME }}
+        uses: docker/login-action@v2
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & push to Docker Hub (optional)
+        if: ${{ secrets.DOCKERHUB_USERNAME }}
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/app-builder:latest
+
+      - name: Deploy to Google Cloud Run (optional)
+        if: ${{ secrets.GCP_SA_KEY }}
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          IMAGE: ghcr.io/${{ github.repository_owner }}/app-builder:latest
+        run: |
+          echo "$GCP_SA_KEY" > /tmp/gcp-key.json
+          gcloud auth activate-service-account --key-file=/tmp/gcp-key.json
+          gcloud config set project $(jq -r .project_id /tmp/gcp-key.json)
+          gcloud run deploy app-builder --image=$IMAGE --region=us-central1 --platform=managed --quiet || true
